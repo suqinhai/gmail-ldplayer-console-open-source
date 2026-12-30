@@ -305,8 +305,9 @@ async function chooseStartupCleanup(index, batch = false) {
   const instance = state.instances.find((item) => item.index === index);
   const online = Boolean(instance?.device);
   $("#startupInstance").textContent = `INSTANCE ${index} · ${instance?.name || "LDPLAYER"}`;
+  $("#startupEntry").closest("label").hidden = !batch;
   $("#startupScope").textContent = batch
-    ? "仅在本批次开始时清理一次，完成后再打开应用。"
+    ? "注册入口仅对本批次生效。若选择清理，只在批次开始时清理一次。"
     : online ? "此实例已在线，确认后会立即清理所选数据。" : "模拟器启动并连接 ADB 后，将清理所选数据。";
   $('button[value="skip"]', dialog).textContent = !batch && online ? "仅连接" : "直接启动";
   $("#confirmCleanup").textContent = batch ? "清理并启动批次" : online ? "连接并清理" : "启动并清理";
@@ -327,8 +328,12 @@ async function chooseStartupCleanup(index, batch = false) {
 async function startBatch(payload) {
   if (state.busy) return;
   if (payload.mode === "new" && state.dashboard?.status.ldplayer.autoPrepare !== false) {
+    const entry = $("#startupEntry");
+    const viaPlayStore = payload.viaPlayStore ?? state.settings?.registration?.viaPlayStore ?? true;
+    entry.value = viaPlayStore ? "playStore" : "gmail";
     const cleanup = await chooseStartupCleanup(payload.instance, true);
     if (!cleanup) return;
+    payload.viaPlayStore = entry.value === "playStore";
     payload.startupCleanup = cleanup;
   }
   state.busy = true;
