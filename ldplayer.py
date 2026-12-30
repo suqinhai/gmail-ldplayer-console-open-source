@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -24,12 +25,13 @@ except Exception:
 BOOT_WAIT = int(os.environ.get("LDPLAYER_BOOT_WAIT", "120"))
 CONNECT_RETRY_SLEEP = float(os.environ.get("LDPLAYER_CONNECT_RETRY_SLEEP", "3"))
 
-GOOGLE_PKGS = (
-    "com.google.android.gms",
-    "com.google.android.gsf",
-    "com.google.android.gm",
-    "com.android.vending",
-)
+STARTUP_PACKAGES = {
+    "google": ("com.google.android.gms", "com.google.android.gsf"),
+    "gmail": ("com.google.android.gm",),
+    "playStore": ("com.android.vending",),
+}
+STARTUP_CLEANUP_CHOICES = ("accounts", *STARTUP_PACKAGES)
+GOOGLE_PKGS = tuple(pkg for packages in STARTUP_PACKAGES.values() for pkg in packages)
 
 APPIUM_PKGS = (
     "io.appium.uiautomator2.server",
@@ -580,7 +582,9 @@ def account_names(adb_port: int) -> list[str]:
 
 
 def _dump_nodes(adb_port: int) -> list[tuple[str, int, int]]:
-    adb_sh(adb_port, "uiautomator", "dump", "/sdcard/_reset.xml", timeout=20)
+    ok, out, err = adb_sh(adb_port, "uiautomator", "dump", "/sdcard/_reset.xml", timeout=20)
+    if not ok or "ERROR:" in out + err:
+        return []
     ok, out, _ = adb("-s", udid(adb_port), "exec-out", "cat", "/sdcard/_reset.xml", timeout=15)
     if not ok:
         return []
@@ -598,13 +602,19 @@ def _tap(adb_port: int, x: int, y: int) -> None:
     adb_sh(adb_port, "input", "tap", str(x), str(y), timeout=10)
 
 
+def _is_remove_account(text: str) -> bool:
+    return text.upper() == "REMOVE ACCOUNT" or bool(re.fullmatch(r"(移除|删除|刪除)[账帐帳][号户號戶]", text))
+
+
 def remove_all_accounts(adb_port: int, max_rounds: int = 8, account_name: str = "") -> int:
     removed = 0
     for _ in range(max_rounds):
         names = account_names(adb_port)
         if not names or (account_name and account_name not in names):
             break
-        adb_sh(adb_port, "am", "start", "-a", "android.settings.SYNC_SETTINGS", timeout=15)
+        ok, _, _ = adb_sh(adb_port, "am", "start", "-a", "android.settings.SYNC_SETTINGS", timeout=15)
+        if not ok:
+            break
         time.sleep(2.5)
         nodes = _dump_nodes(adb_port)
         account_row = next(
@@ -617,18 +627,18 @@ def remove_all_accounts(adb_port: int, max_rounds: int = 8, account_name: str = 
         _tap(adb_port, *account_row)
         time.sleep(2)
         nodes = _dump_nodes(adb_port)
-        remove_button = next(((x, y) for text, x, y in nodes if text.upper() == "REMOVE ACCOUNT"), None)
+        remove_button = next(((x, y) for text, x, y in nodes if _is_remove_account(text)), None)
         if not remove_button:
             log("REMOVE ACCOUNT button not found")
             break
         _tap(adb_port, *remove_button)
         time.sleep(2)
-        confirms = [(x, y) for text, x, y in _dump_nodes(adb_port) if text.upper() == "REMOVE ACCOUNT"]
+        confirms = [(x, y) for text, x, y in _dump_nodes(adb_port) if _is_remove_account(text)]
         if confirms:
             _tap(adb_port, *max(confirms, key=lambda item: item[1]))
             time.sleep(3)
         removed += 1
-        log(f"removed an account via UI (total {removed})")
+        log(f"requested account removal via UI (total {removed})")
     if removed:
         adb_sh(adb_port, "input", "keyevent", "KEYCODE_HOME", timeout=10)
     return removed
@@ -665,11 +675,73 @@ def factory_reset_google(adb_port: int) -> int:
     return len(remaining)
 
 
-def prepare_instance(instance: str | None = None, adb_port: int | None = None) -> str:
-    """Ensure Android is online without resetting accounts or Google service data."""
+def _google_accounts(adb_port: int) -> list[str] | None:
+    """Read only the active account section, excluding history and other profiles."""
+    ok, out, _ = adb_sh(adb_port, "dumpsys", "account", timeout=20)
+    if ok:
+        lines = iter(out.splitlines())
+        for line in lines:
+            header = re.fullmatch(r"Accounts:\s*(\d+)", line.strip())
+            if not header:
+                continue
+            names = []
+            for _ in range(int(header[1])):
+                row = re.match(r"Account \{name=(.+?),\s*type=([^}]+)\}", next(lines, "").strip())
+                if not row:
+                    return None
+                if row[2] == "com.google":
+                    names.append(row[1])
+            return names
+    return None
+
+
+def _cleanup_on_start(adb_port: int, cleanup: tuple[str, ...], warn: Callable[[str], None]) -> None:
+    if "accounts" in cleanup:
+        names = _google_accounts(adb_port)
+        if names is None:
+            warn("无法读取模拟器账号，已跳过账号清理")
+        elif not names:
+            log("未发现已有 Google 账号")
+        else:
+            for name in names:
+                if not remove_all_accounts(adb_port, max_rounds=1, account_name=name):
+                    adb_sh(adb_port, "input", "keyevent", "KEYCODE_HOME", timeout=10)
+            remaining = _google_accounts(adb_port)
+            if remaining is None:
+                warn("无法确认 Google 账号清理结果")
+            elif remaining:
+                warn(f"仍有 {len(remaining)} 个 Google 账号，请在模拟器设置中核对")
+            else:
+                log(f"已从模拟器移除 {len(names)} 个 Google 账号")
+
+    for key, packages in STARTUP_PACKAGES.items():
+        if key not in cleanup:
+            continue
+        for package in packages:
+            adb_sh(adb_port, "am", "force-stop", package, timeout=20)
+            ok, out, err = adb_sh(adb_port, "pm", "clear", package, timeout=60)
+            if ok and out.strip() == "Success":
+                log(f"已清空 {package} 数据")
+            else:
+                warn(f"{package} 清空失败，{(err or out or '未收到成功响应')[:80]}")
+
+
+def prepare_instance(
+    instance: str | None = None,
+    adb_port: int | None = None,
+    *,
+    cleanup: tuple[str, ...] = (),
+    warn: Callable[[str], None] = log,
+) -> str:
+    """Wait for Android, then apply only the cleanup explicitly requested for this launch."""
     reference = instance or default_instance()
+    adb_port = adb_port or default_adb_port(instance_index(reference))
     target = ensure_instance(reference, adb_port, wait_boot=True)
-    log(f"instance {reference} connected at {target}; existing accounts and app data preserved")
+    if cleanup:
+        log(f"实例 {reference} 已连接，正在执行启动清理")
+        _cleanup_on_start(adb_port, cleanup, warn)
+    else:
+        log(f"instance {reference} connected at {target}; existing accounts and app data preserved")
     return target
 
 

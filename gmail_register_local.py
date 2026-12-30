@@ -2866,6 +2866,8 @@ def enable_phone_2fa(
 
 
 def main() -> int:
+    import ldplayer as emulator
+
     run_started_at = time.time()
     parser = argparse.ArgumentParser(description="Drive Gmail account signup locally.")
     parser.add_argument("--server", default=APPIUM_SERVER)
@@ -2877,6 +2879,10 @@ def main() -> int:
     parser.add_argument("--system-port", type=int, default=int(APPIUM_SYSTEM_PORT) if str(APPIUM_SYSTEM_PORT).isdigit() else None)
     parser.add_argument("--no-reset", action="store_true", default=True)
     parser.add_argument("--no-prepare-emulator", action="store_true", help="Skip LDPlayer startup and connection checks.")
+    parser.add_argument(
+        "--startup-cleanup", nargs="+", choices=emulator.STARTUP_CLEANUP_CHOICES, default=(),
+        help="Clean selected local data once after Android boots and before opening apps.",
+    )
     parser.add_argument("--no-switch-node", action="store_true", help="Skip Clash node switching before a fresh run.")
     parser.add_argument("--keep-emulator", action="store_true", help="Do not close the LDPlayer instance after this run.")
     parser.add_argument("--stop-after-create-account", action="store_true")
@@ -2947,8 +2953,6 @@ def main() -> int:
         # native GMS Security settings, so no logout/re-login is needed.
         args.second_login = False
 
-    import ldplayer as emulator
-
     instance = args.instance or emulator.default_instance()
     instance_index = emulator.instance_index(instance)
     adb_port = args.adb_port or emulator.parse_adb_port(args.device) or emulator.default_adb_port(instance_index)
@@ -3004,7 +3008,7 @@ def main() -> int:
                         log(f"Node switch error ignored: {exc}")
                 else:
                     log("Another local Gmail run is active; keeping the current Clash node.")
-            args.device = emulator.prepare_instance(instance, adb_port)
+            args.device = emulator.prepare_instance(instance, adb_port, cleanup=tuple(args.startup_cleanup))
             emulator_prepared = True
         elif AUTO_SWITCH_NODE and not args.no_switch_node and not args.resume_after_phone and not args.resume_security:
             try:

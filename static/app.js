@@ -11,6 +11,7 @@ const state = {
   logTaskId: null,
   taskStartedAt: null,
   busy: false,
+  cleaningIndex: null,
   selectedAccount: null,
   totpRemaining: 0,
   totpTimer: null,
@@ -295,7 +296,41 @@ function renderTask(task) {
   if (state.task.startedAt) state.taskStartedAt = state.task.startedAt;
 }
 
+function selectedCleanup() {
+  return new FormData($("#startupForm")).getAll("cleanup").filter(Boolean);
+}
+
+async function chooseStartupCleanup(index, batch = false) {
+  const dialog = $("#startupDialog");
+  const instance = state.instances.find((item) => item.index === index);
+  const online = Boolean(instance?.device);
+  $("#startupInstance").textContent = `INSTANCE ${index} · ${instance?.name || "LDPLAYER"}`;
+  $("#startupScope").textContent = batch
+    ? "仅在本批次开始时清理一次，完成后再打开应用。"
+    : online ? "此实例已在线，确认后会立即清理所选数据。" : "模拟器启动并连接 ADB 后，将清理所选数据。";
+  $('button[value="skip"]', dialog).textContent = !batch && online ? "仅连接" : "直接启动";
+  $("#confirmCleanup").textContent = batch ? "清理并启动批次" : online ? "连接并清理" : "启动并清理";
+  $("#confirmCleanup").disabled = !selectedCleanup().length;
+  dialog.returnValue = "cancel";
+  const closed = new Promise((resolve) => dialog.addEventListener("close", resolve, { once: true }));
+  dialog.showModal();
+  await closed;
+  if (dialog.returnValue === "skip") return [];
+  if (dialog.returnValue !== "clean") return null;
+  if (state.dashboard?.status.ldplayer.autoPrepare === undefined) {
+    toast("当前控制台尚未加载清理功能，请重启 start.bat 后刷新页面。", true);
+    return null;
+  }
+  return selectedCleanup();
+}
+
 async function startBatch(payload) {
+  if (state.busy) return;
+  if (payload.mode === "new" && state.dashboard?.status.ldplayer.autoPrepare !== false) {
+    const cleanup = await chooseStartupCleanup(payload.instance, true);
+    if (!cleanup) return;
+    payload.startupCleanup = cleanup;
+  }
   state.busy = true;
   try {
     const body = await api("/api/task/start", { method: "POST", body: JSON.stringify(payload) });
@@ -397,6 +432,7 @@ async function refreshHistory() {
 
 function deviceCard(item, order) {
   const online = Boolean(item.device);
+  const cleaning = state.cleaningIndex === item.index;
   return `
     <article class="card device-card" data-index="${item.index}" style="animation-delay:${order * 60}ms">
       <div class="device-top">
@@ -409,8 +445,8 @@ function deviceCard(item, order) {
         <div><span>DEVICE</span><b>${escapeHtml(item.device || "—")}</b></div>
       </div>
       <div class="device-actions">
-        <button class="outline-button" data-device-action="launch" data-index="${item.index}" type="button">${online ? "重新连接" : "启动实例"}</button>
-        <button class="danger-button" data-device-action="stop" data-index="${item.index}" type="button" ${item.android_started ? "" : "disabled"}>停止</button>
+        <button class="outline-button" data-device-action="launch" data-index="${item.index}" type="button" ${cleaning ? "disabled" : ""}>${cleaning ? "正在连接并清理…" : online ? "重新连接" : "启动实例"}</button>
+        <button class="danger-button" data-device-action="stop" data-index="${item.index}" type="button" ${item.android_started && !cleaning ? "" : "disabled"}>停止</button>
       </div>
     </article>`;
 }
@@ -430,17 +466,35 @@ async function refreshInstances() {
 }
 
 async function deviceAction(action, index) {
+  if (state.busy) return;
+  const payload = { index: Number(index) };
+  if (action === "launch") {
+    const cleanup = await chooseStartupCleanup(payload.index);
+    if (!cleanup) return;
+    payload.startupCleanup = cleanup;
+    if (cleanup.length) {
+      state.cleaningIndex = payload.index;
+      $("#deviceGrid").innerHTML = state.instances.map(deviceCard).join("");
+    }
+  }
   state.busy = true;
   toast(action === "launch" ? `正在连接实例 ${index}…` : `正在停止实例 ${index}…`);
   try {
-    await api(`/api/instance/${action}`, {
+    const result = await api(`/api/instance/${action}`, {
       method: "POST",
-      body: JSON.stringify({ index: Number(index) }),
+      body: JSON.stringify(payload),
     });
-    toast(action === "launch" ? `实例 ${index} 已连接` : `实例 ${index} 已停止`);
+    if (result.warnings?.length) {
+      toast(`实例 ${index} 已连接。${result.warnings.join("。")}`, true);
+    } else if (result.warnings && payload.startupCleanup?.length) {
+      toast(`实例 ${index} 已连接，所选数据已清理`);
+    } else {
+      toast(action === "launch" ? `实例 ${index} 已连接` : `实例 ${index} 已停止`);
+    }
   } catch (error) {
     toast(error.message, true);
   } finally {
+    state.cleaningIndex = null;
     state.busy = false;
     await Promise.all([refreshInstances(), refreshDashboard(true)]);
   }
@@ -781,6 +835,9 @@ function bindEvents() {
     if (resume) $("#taskQuantity").value = 1;
   });
 
+  $("#startupForm").addEventListener("change", () => {
+    $("#confirmCleanup").disabled = !selectedCleanup().length;
+  });
   $("#deviceGrid").addEventListener("click", (event) => {
     const button = event.target.closest("[data-device-action]");
     if (button) deviceAction(button.dataset.deviceAction, button.dataset.index);

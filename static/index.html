@@ -347,6 +347,37 @@
       </div>
     </div>
 
+    <dialog id="startupDialog" class="startup-dialog" aria-labelledby="startupTitle" aria-describedby="startupScope startupWarning">
+      <form method="dialog" class="dialog-shell" id="startupForm">
+        <div class="dialog-head">
+          <div><span class="card-index" id="startupInstance"></span><h2 id="startupTitle">模拟器启动清理</h2></div>
+          <button class="dialog-close" value="cancel" aria-label="取消启动" autofocus>×</button>
+        </div>
+        <div class="startup-options">
+          <p id="startupScope"></p>
+          <label>清理已有账号
+            <select name="cleanup">
+              <option value="accounts">尝试清理</option>
+              <option value="">保留账号</option>
+            </select>
+          </label>
+          <label><span>清空 Google 服务数据<small>包括 Google Play 服务和服务框架</small></span>
+            <input type="checkbox" name="cleanup" value="google" checked>
+          </label>
+          <label>清空 Gmail 数据<input type="checkbox" name="cleanup" value="gmail" checked></label>
+          <label>清空 Play 商店数据<input type="checkbox" name="cleanup" value="playStore" checked></label>
+          <p id="startupWarning">账号仅从此实例移除。清空后，未同步的数据无法恢复。</p>
+        </div>
+        <div class="dialog-actions">
+          <button class="text-button" value="cancel">取消</button>
+          <div>
+            <button class="outline-button" value="skip">直接启动</button>
+            <button class="primary-button" id="confirmCleanup" value="clean">启动并清理</button>
+          </div>
+        </div>
+      </form>
+    </dialog>
+
     <dialog id="accountDialog" class="account-dialog">
       <form method="dialog" class="dialog-shell" id="accountForm">
         <div class="dialog-head">

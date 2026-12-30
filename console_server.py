@@ -26,6 +26,7 @@ from urllib.parse import parse_qs, urlparse
 from typing import Any
 
 import ldplayer
+from config import AUTO_PREPARE_EMULATOR
 from console_store import STORE
 from task_status import PLAY_STORE_HANDOFF_EXIT, finished_batch_state
 
@@ -42,6 +43,19 @@ class ApiError(Exception):
         self.message = message
 
 
+def startup_cleanup(payload: dict, index_key: str) -> tuple[str, ...]:
+    selected = payload.get("startupCleanup", [])
+    if not isinstance(selected, list) or any(key not in ldplayer.STARTUP_CLEANUP_CHOICES for key in selected):
+        raise ApiError(HTTPStatus.BAD_REQUEST, "启动清理选项无效")
+    if selected:
+        index = payload.get(index_key)
+        if type(index) is not int or index < 0:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "清理前请指定目标实例编号")
+        if any((s["environment"] or {}).get("instance") == index for s in LOGINS.list_active()):
+            raise ApiError(HTTPStatus.CONFLICT, "该实例正在使用登录环境，无法清理")
+    return tuple(dict.fromkeys(selected))
+
+
 @dataclass
 class RunningTask:
     id: str
@@ -53,6 +67,7 @@ class RunningTask:
     log_handle: object
     command: list[str]
     environment: dict[str, str]
+    startup_cleanup: tuple[str, ...] = ()
     proxy_url: str = ""
     snapshot_path: str = ""
     state: str = "queued"
@@ -205,7 +220,32 @@ class TaskManager:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._task: RunningTask | None = None
+        self._cleaning: set[int] = set()
         RUNSTATE.mkdir(exist_ok=True)
+
+    def launch_instance(self, payload: dict) -> dict:
+        cleanup = startup_cleanup(payload, "index")
+        index = int(payload.get("index", 0))
+        port = ldplayer.default_adb_port(index)
+        if not cleanup:
+            return {"device": ldplayer.ensure_instance(str(index), port, wait_boot=True)}
+
+        with self._lock:
+            task = self._task
+            if index in self._cleaning or (
+                task and task.instance == index and task.state in {"queued", "running", "stopping"}
+            ):
+                raise ApiError(HTTPStatus.CONFLICT, "实例正在执行任务或清理，请稍后再试")
+            self._cleaning.add(index)
+        try:
+            if not any(item.index == index for item in ldplayer.list_instances()):
+                raise ApiError(HTTPStatus.NOT_FOUND, f"雷电实例 {index} 不存在")
+            warnings = []
+            device = ldplayer.prepare_instance(str(index), port, cleanup=cleanup, warn=warnings.append)
+            return {"device": device, "warnings": warnings}
+        finally:
+            with self._lock:
+                self._cleaning.discard(index)
 
     def _snapshot_locked(self) -> dict:
         if self._task is None:
@@ -250,6 +290,8 @@ class TaskManager:
             raise ApiError(HTTPStatus.BAD_REQUEST, "实例、数量和密码长度必须是整数") from exc
         if index < 0:
             raise ApiError(HTTPStatus.BAD_REQUEST, "实例编号不能为负数")
+        if index in self._cleaning:
+            raise ApiError(HTTPStatus.CONFLICT, "实例正在清理，请稍后再试")
         if not 1 <= quantity <= 50:
             raise ApiError(HTTPStatus.BAD_REQUEST, "单批任务数量必须在 1 到 50 之间")
         if not 10 <= password_length <= 64:
@@ -268,6 +310,9 @@ class TaskManager:
             raise ApiError(HTTPStatus.BAD_REQUEST, "任务入口无效")
         if mode != "new":
             quantity = 1
+        cleanup = startup_cleanup(payload, "instance") if mode == "new" else ()
+        if cleanup and not AUTO_PREPARE_EMULATOR:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "已关闭模拟器自动准备，请先在设备管理中清理")
 
         adb_port = ldplayer.default_adb_port(index)
         command = [
@@ -367,6 +412,7 @@ class TaskManager:
             log_handle=log_handle,
             command=command,
             environment=env,
+            startup_cleanup=cleanup,
             proxy_url=proxy_url,
         )
         return task, command, env
@@ -394,8 +440,12 @@ class TaskManager:
                 if task.stop_event.is_set():
                     break
                 task.log_handle.write(f"\n{'=' * 26} BATCH {item}/{task.total} {'=' * 26}\n")
+                # A launch confirmation covers this batch's first startup only.
+                item_command = command
+                if item == 1 and task.startup_cleanup:
+                    item_command = [*command, "--startup-cleanup", *task.startup_cleanup]
                 process = subprocess.Popen(
-                    command,
+                    item_command,
                     cwd=ROOT,
                     stdin=subprocess.DEVNULL,
                     stdout=task.log_handle,
@@ -516,7 +566,7 @@ def environment_status() -> dict:
         or ""
     ).strip()
     return {
-        "ldplayer": {"ok": bool(console_path), "path": console_path},
+        "ldplayer": {"ok": bool(console_path), "path": console_path, "autoPrepare": AUTO_PREPARE_EMULATOR},
         "adb": {"ok": adb_ok, "path": ldplayer.adb_path(), "detail": (adb_out or adb_err).splitlines()[:1]},
         "appium": _appium_status(),
         "python": {"ok": True, "version": sys.version.split()[0], "path": sys.executable},
@@ -695,9 +745,7 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         payload = self._read_json()
         if path == "/api/instance/launch":
-            index = int(payload.get("index", 0))
-            device = ldplayer.ensure_instance(str(index), ldplayer.default_adb_port(index), wait_boot=True)
-            self._send_json(HTTPStatus.OK, {"ok": True, "device": device})
+            self._send_json(HTTPStatus.OK, {"ok": True, **TASKS.launch_instance(payload)})
             return
         if path == "/api/instance/stop":
             index = int(payload.get("index", 0))
