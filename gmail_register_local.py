@@ -1591,6 +1591,44 @@ def auto_phone_verification(
     return "phone_verification"
 
 
+EMAIL_OR_PHONE_TITLE = "use an email address or phone number"
+NO_EMAIL_OR_PHONE_LINK = "Don't have an email address or phone number?"
+GMAIL_ADDRESS_MARKERS = ("create an email address", "gmail address", "how you'll sign in")
+
+
+def signup_page_text(texts: list[str]) -> str:
+    # WebView can wrap the heading across lines and use curly apostrophes.
+    return " ".join(normalized_text(" ".join(texts)).split())
+
+
+def wait_for_gmail_address_page(driver: webdriver.Remote, timeout: int = 90) -> list[str]:
+    """Select the no-existing-contact option once, then wait for the address form."""
+    deadline = time.monotonic() + timeout
+    clicked = False
+    while True:
+        texts = visible_texts(driver)
+        joined = signup_page_text(texts)
+        if "please select your gender" in joined:
+            raise RuntimeError("基本信息页仍提示请选择性别（Please select your gender），请在模拟器中检查。")
+        if "module load failure" in joined:
+            raise RuntimeError("Google 页面模块加载失败，请检查模拟器网络后重试。")
+        if EMAIL_OR_PHONE_TITLE in joined:
+            if not clicked:
+                if not click_text(driver, NO_EMAIL_OR_PHONE_LINK, timeout=10):
+                    raise RuntimeError("未找到“没有邮箱或手机号？”链接，请检查模拟器页面。")
+                clicked = True
+                log("[signup] 已点击“没有邮箱或手机号？”，等待 Gmail 地址页面")
+        elif any(marker in joined for marker in GMAIL_ADDRESS_MARKERS):
+            log_screen("gmail address page", texts)
+            return texts
+        if time.monotonic() >= deadline:
+            log_screen("unexpected page while waiting for Gmail address page", texts)
+            if clicked:
+                raise RuntimeError("点击“没有邮箱或手机号？”后未进入 Gmail 地址页面，请检查模拟器页面。")
+            raise RuntimeError("等待 Gmail 地址页面超时，请检查模拟器页面。")
+        time.sleep(2)
+
+
 def create_account_flow(
     driver: webdriver.Remote,
     account: Account,
@@ -1602,7 +1640,7 @@ def create_account_flow(
     resume_from_screen: bool = False,
 ) -> str:
     texts = dump_state(driver, "sign-in stage")
-    joined = "\n".join(texts).lower()
+    joined = signup_page_text(texts)
     at_name = resume_from_screen and any(
         marker in joined for marker in ("enter your name", "create your google account")
     )
@@ -1610,8 +1648,7 @@ def create_account_flow(
         marker in joined for marker in ("enter your birthday and gender", "basic information")
     )
     at_gmail = resume_from_screen and any(
-        marker in joined
-        for marker in ("create an email address", "gmail address", "choose your gmail address")
+        marker in joined for marker in (EMAIL_OR_PHONE_TITLE, *GMAIL_ADDRESS_MARKERS)
     )
     at_password = resume_from_screen and any(
         marker in joined for marker in ("create a strong password", "show password")
@@ -1646,21 +1683,7 @@ def create_account_flow(
         submit_birthday_page(driver, account)
 
     if not at_password:
-        texts = require_page(
-            driver,
-            [
-                "Create an email address", "Gmail address", "Choose your Gmail address", "How you'll sign in",
-                "Please select your gender", "Module load failure",
-            ],
-            "Gmail address page",
-            timeout=90,
-        )
-        joined = "\n".join(texts).lower()
-        if "please select your gender" in joined:
-            raise RuntimeError("基本信息页仍提示请选择性别（Please select your gender），请在模拟器中检查。")
-        if "module load failure" in joined:
-            raise RuntimeError("Google 页面模块加载失败，请检查模拟器网络后重试。")
-        texts = dump_state(driver, "gmail address page")
+        texts = wait_for_gmail_address_page(driver)
         desired = f"{account.username}@gmail.com"
         if any(desired == text for text in texts):
             click_text(driver, desired, timeout=10)
@@ -1672,7 +1695,7 @@ def create_account_flow(
                 if not input_by_text_hint(driver, "Gmail address", account.username, timeout=5):
                     if not input_by_text_hint(driver, "Username", account.username, timeout=5):
                         input_edittexts(driver, [account.username])
-        elif "How you'll sign in" in "\n".join(texts) or any("@gmail.com" in text for text in texts):
+        elif "how you'll sign in" in signup_page_text(texts) or any("@gmail.com" in text for text in texts):
             if not input_edittext_index(driver, 0, account.username, timeout=10):
                 if not input_by_text_hint(driver, "Gmail address", account.username, timeout=5):
                     input_by_text_hint(driver, "Username", account.username, timeout=5)
@@ -1738,12 +1761,12 @@ def resume_registration_flow(
     adb_port: int | None = None,
 ) -> str:
     texts = dump_state(driver, "resume registration")
-    joined = "\n".join(texts).lower()
+    joined = signup_page_text(texts)
     if "terms of service" in joined and "decline" in joined:
         if click_button(driver, "Accept", timeout=10):
             time.sleep(5)
             texts = dump_state(driver, "resume after Play Store TOS")
-            joined = "\n".join(texts).lower()
+            joined = signup_page_text(texts)
     if account is not None and adb_port is not None:
         import ldplayer as emulator
 
@@ -1767,7 +1790,7 @@ def resume_registration_flow(
         if click_button(driver, "Try again", timeout=10):
             time.sleep(6)
             texts = dump_state(driver, "resume after session retry")
-            joined = "\n".join(texts).lower()
+            joined = signup_page_text(texts)
     if (
         account is not None
         and any(
@@ -1780,9 +1803,8 @@ def resume_registration_flow(
                 "create your google account",
                 "enter your birthday and gender",
                 "basic information",
-                "create an email address",
-                "gmail address",
-                "choose your gmail address",
+                EMAIL_OR_PHONE_TITLE,
+                *GMAIL_ADDRESS_MARKERS,
                 "create a strong password",
                 "show password",
             )
