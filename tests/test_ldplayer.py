@@ -38,6 +38,21 @@ class LDPlayerAdapterTests(unittest.TestCase):
             item = ldplayer.list_instances()[0]
         self.assertTrue(item.android_started)
 
+    def test_list2_preserves_chinese_instance_names(self):
+        output = "0,雷电模拟器,0,0,0,-1,-1,540,960,240\r\n1,测试机,0,0,1,123,456\r\n"
+        with patch.object(ldplayer, "find_console", return_value="ldconsole.exe"), patch.object(
+            ldplayer.subprocess, "run"
+        ) as run:
+            for encoding in ("gbk", "utf-8", "utf-8-sig"):
+                with self.subTest(encoding=encoding):
+                    run.return_value = ldplayer.subprocess.CompletedProcess([], 0, output.encode(encoding), b"")
+                    self.assertEqual(["雷电模拟器", "测试机"], [item.name for item in ldplayer.list_instances()])
+
+    def test_command_decodes_stderr_separately_from_stdout(self):
+        result = ldplayer.subprocess.CompletedProcess([], 1, "输出".encode("utf-8"), "找不到实例".encode("gbk"))
+        with patch.object(ldplayer.subprocess, "run", return_value=result):
+            self.assertEqual((False, "输出", "找不到实例"), ldplayer.run_cmd(["ldconsole.exe"]))
+
     def test_resolve_device_prefers_emulator_serial(self):
         with patch.object(ldplayer, "_online_devices", return_value={"emulator-5554"}):
             self.assertEqual("emulator-5554", ldplayer.resolve_device(5555, connect=False))

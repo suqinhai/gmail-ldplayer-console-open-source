@@ -1,5 +1,6 @@
 import io
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -7,10 +8,33 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import console_server as server
+from console_store import DEFAULT_SETTINGS
 from task_status import PLAY_STORE_HANDOFF_EXIT
 
 
 class BatchTests(unittest.TestCase):
+    def test_log_keeps_chinese_characters_across_read_boundaries(self):
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.object(server, "RUNSTATE", Path(temp)),
+            patch.dict(server.os.environ, {"PYTHONIOENCODING": "gbk"}),
+            patch.object(server.STORE, "get_settings", return_value=DEFAULT_SETTINGS),
+            patch.object(server.ldplayer, "list_instances", return_value=[Mock(index=0)]),
+        ):
+            manager = server.TaskManager()
+            task, _, env = manager._prepare({"instance": 0})
+            manager._task = task
+            with task.log_handle as log:
+                prefix = "a" * 255_999
+                log.write(prefix + "中文日志\n")
+                first = manager.read_log(0)
+                self.assertEqual(len(prefix), first["offset"])
+                self.assertEqual(prefix, first["text"])
+                second = manager.read_log(first["offset"])
+                self.assertEqual("中文日志", second["text"].rstrip())
+                self.assertEqual(task.log_path.stat().st_size, second["offset"])
+                self.assertEqual("utf-8", env["PYTHONIOENCODING"])
+
     def run_batch(self, codes, total):
         manager = server.TaskManager()
         task = server.RunningTask(

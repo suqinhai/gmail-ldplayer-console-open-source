@@ -71,23 +71,26 @@ def log(message: str) -> None:
     print(f"[ldplayer] {message}", flush=True)
 
 
+def _decode_command_output(raw: bytes | str | None) -> str:
+    if not raw:
+        return ""
+    if isinstance(raw, bytes):
+        try:
+            raw = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            # Chinese LDPlayer builds can emit GBK even when Python uses UTF-8.
+            raw = raw.decode("gb18030", errors="replace")
+    return raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
 def run_cmd(args: list[str], timeout: int = 30) -> tuple[bool, str, str]:
     try:
-        proc = subprocess.run(
-            args,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            encoding="utf-8",
-            errors="replace",
-        )
-        return proc.returncode == 0, (proc.stdout or "").strip(), (proc.stderr or "").strip()
+        proc = subprocess.run(args, capture_output=True, timeout=timeout)
+        return proc.returncode == 0, _decode_command_output(proc.stdout), _decode_command_output(proc.stderr)
     except FileNotFoundError as exc:
         return False, "", f"command not found: {args[0]} ({exc})"
     except subprocess.TimeoutExpired as exc:
-        stdout = exc.stdout if isinstance(exc.stdout, str) else ""
-        stderr = exc.stderr if isinstance(exc.stderr, str) else "timeout"
-        return False, stdout.strip(), stderr.strip()
+        return False, _decode_command_output(exc.stdout), _decode_command_output(exc.stderr) or "timeout"
 
 
 def _registry_install_locations() -> list[Path]:

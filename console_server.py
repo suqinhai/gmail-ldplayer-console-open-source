@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import csv
 import io
 import json
@@ -363,6 +364,8 @@ class TaskManager:
 
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
+        # Both stdout and stderr are redirected into the same UTF-8 log.
+        env["PYTHONIOENCODING"] = "utf-8"
         env["PHONE_VERIFICATION_MODE"] = "auto" if auto_phone else "manual"
         env["AUTO_SWITCH_NODE"] = "1" if settings["network"].get("autoSwitchNode") else "0"
         sms = settings["sms"]
@@ -523,10 +526,12 @@ class TaskManager:
             with task.log_path.open("rb") as handle:
                 handle.seek(offset)
                 raw = handle.read(256_000)
-                new_offset = handle.tell()
+            # Leave a partial UTF-8 character for the next poll.
+            final = task.log_handle.closed and offset + len(raw) >= size
+            text, consumed = codecs.utf_8_decode(raw, "replace", final)
             return {
-                "offset": new_offset,
-                "text": raw.decode("utf-8", errors="replace"),
+                "offset": offset + consumed,
+                "text": text,
                 "task": snapshot,
             }
 
