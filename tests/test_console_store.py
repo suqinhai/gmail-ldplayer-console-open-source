@@ -8,6 +8,7 @@ MODULE_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(MODULE_ROOT))
 
 from console_store import ConsoleStore, current_totp, normalize_totp_secret
+from task_status import PLAY_STORE_HANDOFF_EXIT
 
 
 class ConsoleStoreTests(unittest.TestCase):
@@ -17,6 +18,25 @@ class ConsoleStoreTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp_dir.cleanup()
+
+    def test_history_reinterprets_only_legacy_finished_batches(self):
+        for key, state, completed, failed, code, expected in (
+            ("all_failed", "finished", 0, 1, 1, "failed"),
+            ("mixed", "finished", 1, 1, 0, "partial"),
+            ("success", "finished", 1, 0, 0, "finished"),
+            ("stopped", "stopped", 0, 1, 1, "stopped"),
+            ("running", "running", 0, 1, 1, "running"),
+            ("handoff", "finished", 0, 1, PLAY_STORE_HANDOFF_EXIT, "play_store_manual"),
+        ):
+            with self.subTest(key=key):
+                self.store.save_task({
+                    "id": key, "state": state, "completed": completed,
+                    "failed": failed, "exitCode": code, "total": completed + failed,
+                })
+                row = next(item for item in self.store.task_history() if item["id"] == key)
+                self.assertEqual(row["state"], expected)
+                self.assertEqual(row["exitCode"], code)
+                self.assertEqual(row["failed"], 0 if key == "handoff" else failed)
 
     def test_account_secrets_round_trip_and_stay_out_of_list(self):
         account = self.store.upsert_account(

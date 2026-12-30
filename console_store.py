@@ -22,6 +22,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from task_status import PLAY_STORE_HANDOFF_EXIT, finished_batch_state
+
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_DB_PATH = ROOT / ".data" / "console.db"
@@ -589,13 +591,21 @@ class ConsoleStore:
             {
                 "id": row["id"],
                 "instance": row["instance"],
-                "state": row["state"],
+                # Older consoles marked every normally terminated batch as finished.
+                "state": (
+                    finished_batch_state(row["completed"], row["failed"], row["exit_code"])
+                    if row["state"] == "finished" else row["state"]
+                ),
                 "prefix": row["prefix"],
                 "proxyUrl": row["proxy_url"],
                 "snapshotPath": row["snapshot_path"],
                 "total": row["total"],
                 "completed": row["completed"],
-                "failed": row["failed"],
+                "failed": (
+                    max(0, row["failed"] - 1)
+                    if row["state"] == "finished" and row["exit_code"] == PLAY_STORE_HANDOFF_EXIT
+                    else row["failed"]
+                ),
                 "startedAt": _iso(row["started_at"]),
                 "finishedAt": _iso(row["finished_at"]),
                 "exitCode": row["exit_code"],

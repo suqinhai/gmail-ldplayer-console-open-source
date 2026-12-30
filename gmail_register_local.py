@@ -14,8 +14,11 @@ from urllib.request import urlopen
 
 from appium import webdriver
 from appium.options.android import UiAutomator2Options
-from selenium.common.exceptions import StaleElementReferenceException, WebDriverException
+from selenium.common.exceptions import StaleElementReferenceException, TimeoutException, WebDriverException
 from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+
+from task_status import PLAY_STORE_HANDOFF_EXIT
 
 try:
     from config import (
@@ -114,6 +117,7 @@ MONTHS = [
 
 
 MANUAL_HANDOFF_RESULTS = {
+    "play_store_manual",
     "phone_verification",
     "manual_verification",
     "terms_waiting_for_user",
@@ -514,10 +518,14 @@ def manual_handoff_result(texts: list[str]) -> str | None:
     return None
 
 
-def dump_state(driver: webdriver.Remote, title: str) -> list[str]:
-    texts = visible_texts(driver)
+def log_screen(title: str, texts: list[str]) -> None:
     log(f"\n--- {title} ---")
     log(" | ".join(texts[:80]))
+
+
+def dump_state(driver: webdriver.Remote, title: str) -> list[str]:
+    texts = visible_texts(driver)
+    log_screen(title, texts)
     return texts
 
 
@@ -830,6 +838,96 @@ def select_spinner_by_index(driver: webdriver.Remote, index: int, item_text: str
     return _select_dropdown_item(driver, item_text)
 
 
+def birthday_gender_spinner(driver: webdriver.Remote):
+    # In the Google WebView the ID belongs to a wrapper, and Gender is a hint.
+    xpath = (
+        "//*[@resource-id='gender']//android.widget.Spinner"
+        " | //android.widget.Spinner[@resource-id='gender' or starts-with(@hint, 'Gender')]"
+    )
+    for el in driver.find_elements(By.XPATH, xpath):
+        if is_element_visible(el):
+            return el
+    # Some WebViews only expose the two spinners in form order (Month, Gender).
+    spinners = [el for el in driver.find_elements(By.CLASS_NAME, "android.widget.Spinner") if is_element_visible(el)]
+    return spinners[1] if len(spinners) == 2 else None
+
+
+def ensure_birthday_gender(driver: webdriver.Remote) -> bool:
+    def value(field) -> str:
+        return normalized_text(field.get_attribute("text") or "").strip() if field else ""
+
+    def option(d):
+        xpath = "//android.widget.ListView//*[@text='Rather not say' or @content-desc='Rather not say']"
+        return next((el for el in d.find_elements(By.XPATH, xpath) if is_element_visible(el)), None)
+
+    def selected(d) -> bool:
+        # The open menu also contains the desired text. Read the field itself.
+        return value(birthday_gender_spinner(d)) == "rather not say" and not option(d)
+
+    wait = WebDriverWait(driver, 2, poll_frequency=0.25, ignored_exceptions=(StaleElementReferenceException,))
+    tapped = False
+    for attempt in range(1, 4):
+        try:
+            field = wait.until(birthday_gender_spinner)
+            current = value(field)
+            item = option(driver)
+            if current in {"female", "male", "custom"}:
+                # Preserve a prior selection, but never submit an unexpected tap.
+                return not tapped and not item
+            if not item:
+                if current == "rather not say":
+                    return True
+                field.click()
+                item = wait.until(option)
+            tapped = True
+            driver.execute_script("mobile: clickGesture", {"elementId": item.id})
+            wait.until(selected)
+            log("[birthday] 已确认性别选项生效")
+            return True
+        except (StaleElementReferenceException, TimeoutException):
+            log(f"[birthday] 未确认性别选项（第 {attempt}/3 次）")
+    return False
+
+
+def submit_birthday_page(driver: webdriver.Remote, account: Account) -> None:
+    def birthday_filled(values: list[str]) -> bool:
+        # A missing day such as 1 must not match the year 1988.
+        return (
+            account.month in values
+            and str(account.year) in values
+            and (str(account.day) in values or f"{account.day:02d}" in values)
+        )
+
+    texts = require_page(
+        driver, ["Basic information", "birthday", "gender", "Module load failure"], "birthday page", timeout=45
+    )
+    log_screen("birthday page", texts)
+    if any("module load failure" in text.lower() for text in texts):
+        raise RuntimeError("Google 页面模块加载失败，请检查模拟器网络后重试。")
+    if account.month not in texts and not select_spinner_item(driver, "Month", account.month):
+        if not select_spinner_by_index(driver, 0, account.month):
+            raise RuntimeError("Could not select birth month")
+    if not birthday_filled(texts):
+        for attempt in range(1, 4):
+            if input_birthday_with_keycodes(driver, account.day, account.year):
+                time.sleep(1)
+                texts = dump_state(driver, "birthday after keycode input")
+                if birthday_filled(texts):
+                    log(f"[birthday] 日期已填好（第 {attempt}/3 次）")
+                    break
+        else:
+            raise RuntimeError("基本信息页未能确认出生年月日，未点击下一步。")
+    try:
+        if driver.is_keyboard_shown():
+            driver.hide_keyboard()
+    except WebDriverException:
+        pass
+    if not ensure_birthday_gender(driver):
+        raise RuntimeError("基本信息页未能确认性别（Gender）选项，未点击下一步。请在模拟器中检查下拉框。")
+    if not submit_next(driver, timeout=20):
+        raise RuntimeError("Could not submit the birthday page")
+
+
 def input_birthday_with_keycodes(driver: webdriver.Remote, day: int, year: int) -> bool:
     """Fill the two WebView birthday inputs with Appium key events."""
     edits = [el for el in driver.find_elements(By.CLASS_NAME, "android.widget.EditText") if is_element_visible(el)]
@@ -1029,6 +1127,22 @@ def proceed_gmail_onboarding(driver: webdriver.Remote) -> None:
             break
 
 
+class PlayStoreHandoff(RuntimeError):
+    """The store is already open on a profile. Leave it untouched."""
+
+
+def is_play_store_home(texts: list[str]) -> bool:
+    labels = {normalized_text(text).strip(" .。") for text in texts}
+    profile = {"账号和设置", "帐号和设置", "帳戶和設定", "account and settings"}
+    search = {
+        "在 google play 中搜索", "搜索应用和游戏", "搜尋應用程式和遊戲",
+        "search google play", "search apps & games", "search apps and games", "search games",
+    }
+    return bool(labels & profile) and (
+        bool(labels & search) or {"游戏", "应用"} <= labels or {"games", "apps"} <= labels
+    )
+
+
 def proceed_play_store_onboarding(driver: webdriver.Remote) -> None:
     """Open Google Play Store and advance to the Google account creation page."""
     try:
@@ -1042,12 +1156,23 @@ def proceed_play_store_onboarding(driver: webdriver.Remote) -> None:
     except Exception as exc:
         log(f"Appium start_activity for Play Store failed; will retry in loop: {exc}")
     signin_stuck = 0
+    previous = None
     for _ in range(14):
-        texts = dump_state(driver, "play store onboarding")
+        texts = visible_texts(driver)
         if any("DF-DFERH-01" in text for text in texts):
+            log_screen("play store onboarding", texts)
             raise RuntimeError("Google Play 检索信息失败（DF-DFERH-01）。任务已停止，请先检查商店首页。")
         if any("无法完成更新" in text for text in texts):
+            log_screen("play store onboarding", texts)
             raise RuntimeError("Google Play 无法完成更新。任务已停止，请先在模拟器中检查商店。")
+        if is_play_store_home(texts):
+            raise PlayStoreHandoff(
+                "Google Play 已进入商店首页，未打开注册页。请在模拟器右上角的“账号和设置”中核对当前账号。"
+                "本次未创建新账号，批次已结束。"
+            )
+        if texts != previous:
+            log_screen("play store onboarding", texts)
+            previous = texts
         joined = "\n".join(texts)
         if any(marker in joined for marker in ("Create account", "Enter your name", "First name", "Basic information")):
             return
@@ -1102,7 +1227,7 @@ def proceed_play_store_onboarding(driver: webdriver.Remote) -> None:
             time.sleep(1)
             continue
         time.sleep(2)
-    raise RuntimeError("Could not open Google account creation from Play Store")
+    raise RuntimeError("未能从 Google Play 打开注册页，请在模拟器中检查当前页面。")
 
 
 def complete_post_phone_flow(driver: webdriver.Remote, accept_terms: bool) -> str:
@@ -1474,27 +1599,21 @@ def create_account_flow(
     accept_terms: bool = False,
     auto_phone: bool = False,
     lease_holder: list | None = None,
-    via_play_store: bool = False,
-    skip_onboarding: bool = False,
+    resume_from_screen: bool = False,
 ) -> str:
-    if skip_onboarding:
-        pass
-    elif via_play_store:
-        proceed_play_store_onboarding(driver)
-    else:
-        proceed_gmail_onboarding(driver)
-
     texts = dump_state(driver, "sign-in stage")
     joined = "\n".join(texts).lower()
-    at_name = skip_onboarding and any(
+    at_name = resume_from_screen and any(
         marker in joined for marker in ("enter your name", "create your google account")
     )
-    at_birthday = skip_onboarding and "enter your birthday and gender" in joined
-    at_gmail = skip_onboarding and any(
+    at_birthday = resume_from_screen and any(
+        marker in joined for marker in ("enter your birthday and gender", "basic information")
+    )
+    at_gmail = resume_from_screen and any(
         marker in joined
         for marker in ("create an email address", "gmail address", "choose your gmail address")
     )
-    at_password = skip_onboarding and any(
+    at_password = resume_from_screen and any(
         marker in joined for marker in ("create a strong password", "show password")
     )
     if not (at_name or at_birthday or at_gmail or at_password):
@@ -1524,39 +1643,23 @@ def create_account_flow(
                 raise RuntimeError("Could not submit the name page")
 
     if not (at_gmail or at_password):
-        require_page(driver, ["Basic information", "birthday", "gender"], "birthday page", timeout=45)
-        dump_state(driver, "birthday page")
-        if not select_spinner_item(driver, "Month", account.month):
-            if not select_spinner_by_index(driver, 0, account.month):
-                raise RuntimeError("Could not select birth month")
-        adb_tap(x=801, y=471)
-        time.sleep(1.5)
-        adb_tap(x=801, y=706)
-        time.sleep(1)
-        # Appium can find these WebView fields but sometimes reports success
-        # without writing. ADB input on the focused field is reliable here.
-        birthday_ok = False
-        for attempt in range(3):
-            if input_birthday_with_keycodes(driver, account.day, account.year):
-                time.sleep(1)
-                birthday_text = "\n".join(dump_state(driver, "birthday after keycode input")).lower()
-                birthday_ok = str(account.day) in birthday_text and str(account.year) in birthday_text
-            if birthday_ok:
-                log(f"[2fa] birthday keycode input accepted on attempt {attempt + 1}")
-                break
-            log(f"[2fa] birthday keycode input not accepted yet (attempt {attempt + 1}); retrying")
-        if not birthday_ok:
-            raise RuntimeError("Could not fill birthday with keycodes after retries")
-        if not submit_next(driver, timeout=20):
-            raise RuntimeError("Could not submit the birthday page")
+        submit_birthday_page(driver, account)
 
     if not at_password:
-        require_page(
+        texts = require_page(
             driver,
-            ["Create an email address", "Gmail address", "Choose your Gmail address", "How you'll sign in"],
+            [
+                "Create an email address", "Gmail address", "Choose your Gmail address", "How you'll sign in",
+                "Please select your gender", "Module load failure",
+            ],
             "Gmail address page",
             timeout=90,
         )
+        joined = "\n".join(texts).lower()
+        if "please select your gender" in joined:
+            raise RuntimeError("基本信息页仍提示请选择性别（Please select your gender），请在模拟器中检查。")
+        if "module load failure" in joined:
+            raise RuntimeError("Google 页面模块加载失败，请检查模拟器网络后重试。")
         texts = dump_state(driver, "gmail address page")
         desired = f"{account.username}@gmail.com"
         if any(desired == text for text in texts):
@@ -1694,8 +1797,7 @@ def resume_registration_flow(
             accept_terms=accept_terms,
             auto_phone=auto_phone,
             lease_holder=lease_holder,
-            via_play_store=False,
-            skip_onboarding=True,
+            resume_from_screen=True,
         )
     if "create a strong password" in joined and account is not None:
         log("Resuming from password page; retyping password and continuing to phone verification")
@@ -2874,22 +2976,6 @@ def main() -> int:
         if args.resume_security and account is None:
             log(f"No pending account state found at {STATE_PATH}")
             return 1
-    else:
-        account = generate_account(args.prefix, args.password_length)
-        save_account_state(account, "signup")
-        log("Generated account:")
-        log(f"  email: {account.username}@gmail.com")
-        log(f"  password: {account.password}")
-        log(f"  name: {account.first_name} {account.last_name}")
-        log(f"  birthday: {account.month} {account.day}, {account.year}")
-        if args.auto_phone:
-            log("The script will auto-complete phone verification and final terms pages.")
-            log(f"SMS provider: {args.sms_provider} primary, with other configured providers as fallback.")
-            log("CAPTCHA and any additional Google security checks still require manual handling.")
-        elif args.wait_phone_verification:
-            log("The script will wait at phone/SMS/CAPTCHA verification and continue after you complete it manually.")
-        else:
-            log("The script will stop at phone/SMS/CAPTCHA verification.")
 
     driver = None
     appium_preinstalled = False
@@ -3036,8 +3122,22 @@ def main() -> int:
                 adb_port=adb_port,
             )
         else:
-            if account is None:
-                raise RuntimeError("Account generation failed")
+            # Never replace an existing pending account just to inspect the entry screen.
+            if args.via_play_store:
+                proceed_play_store_onboarding(driver)
+            else:
+                proceed_gmail_onboarding(driver)
+            account = generate_account(args.prefix, args.password_length)
+            save_account_state(account, "signup")
+            log(f"Generated account: {account.username}@gmail.com")
+            if args.auto_phone:
+                log("The script will auto-complete phone verification and final terms pages.")
+                log(f"SMS provider: {args.sms_provider} primary, with other configured providers as fallback.")
+                log("CAPTCHA and any additional Google security checks still require manual handling.")
+            elif args.wait_phone_verification:
+                log("The script will wait at phone/SMS/CAPTCHA verification and continue after you complete it manually.")
+            else:
+                log("The script will stop at phone/SMS/CAPTCHA verification.")
             result = create_account_flow(
                 driver,
                 account,
@@ -3046,7 +3146,6 @@ def main() -> int:
                 accept_terms=args.accept_terms,
                 auto_phone=args.auto_phone or PHONE_VERIFICATION_MODE == "auto",
                 lease_holder=lease_holder,
-                via_play_store=args.via_play_store,
             )
         if (
             account
@@ -3203,6 +3302,10 @@ def main() -> int:
         except Exception as exc:
             log(f"Could not record task history: {exc}")
         return 0
+    except PlayStoreHandoff as exc:
+        result = "play_store_manual"
+        log(f"[需人工处理] 实例 {instance_index}：{exc}")
+        return PLAY_STORE_HANDOFF_EXIT
     except WebDriverException as exc:
         retained_phone = lease_holder[0] if lease_holder else retained_phone
         if account:

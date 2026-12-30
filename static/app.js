@@ -79,6 +79,18 @@ function twofaText(value) {
   }[value] || "未配置";
 }
 
+// An already running server can serve this JS before its Python code is reloaded.
+function normalizeTaskResult(task) {
+  if (task.state !== "finished") return task;
+  if (task.exitCode === 20) {
+    return { ...task, state: "play_store_manual", failed: Math.max(0, task.failed - 1) };
+  }
+  if (task.failed || task.exitCode) {
+    return { ...task, state: task.completed ? "partial" : "failed" };
+  }
+  return task;
+}
+
 function taskStateText(value) {
   return {
     idle: "空闲",
@@ -87,6 +99,8 @@ function taskStateText(value) {
     stopping: "停止中",
     stopped: "已停止",
     finished: "已完成",
+    play_store_manual: "商店需人工处理",
+    partial: "部分失败",
     failed: "失败",
   }[value] || value;
 }
@@ -247,7 +261,7 @@ function populateInstanceSelects(instances) {
 }
 
 function renderTask(task) {
-  state.task = task || { state: "idle" };
+  state.task = normalizeTaskResult(task || { state: "idle" });
   const active = ["queued", "running", "stopping"].includes(state.task.state);
   const total = Number(state.task.total || 0);
   const completed = Number(state.task.completed || 0);
@@ -255,7 +269,8 @@ function renderTask(task) {
   const percent = total ? Math.min(100, Math.round(((completed + failed) / total) * 100)) : 0;
 
   $("#quickTaskState").textContent = taskStateText(state.task.state);
-  $("#quickTaskState").className = `status-tag ${active ? "online" : state.task.state === "failed" ? "warn" : ""}`;
+  const needsAttention = ["failed", "partial", "play_store_manual"].includes(state.task.state);
+  $("#quickTaskState").className = `status-tag ${active ? "online" : needsAttention ? "warn" : ""}`;
   $("#runPercent").textContent = `${percent}%`;
   $("#runProgress").style.width = `${percent}%`;
   $("#runCompleted").textContent = completed;
@@ -269,6 +284,9 @@ function renderTask(task) {
   $("#runDetail").textContent = active
     ? `批次 #${state.task.id} · PID ${state.task.pid || "准备中"}`
     : state.task.finishedAt ? `结束于 ${formatDate(new Date(state.task.finishedAt * 1000).toISOString())}` : "从快速发起或任务中心创建批次";
+  if (state.task.state === "play_store_manual") {
+    $("#runDetail").textContent = `批次已结束，请在实例 ${state.task.instance} 的 Google Play 首页核对当前账号。`;
+  }
 
   $("#taskSectionBadge").textContent = String(taskStateText(state.task.state)).toUpperCase();
   $("#startTask").disabled = active || state.busy;
@@ -348,7 +366,8 @@ async function pollLog() {
   }
 }
 
-function historyRow(item) {
+function historyRow(raw) {
+  const item = normalizeTaskResult(raw);
   const progress = `${item.completed}/${item.total}${item.failed ? ` · 失败 ${item.failed}` : ""}`;
   return `
     <tr>
@@ -833,7 +852,8 @@ function bindEvents() {
 function startClocks() {
   setInterval(() => {
     $("#sidebarClock").textContent = new Date().toLocaleTimeString("zh-CN", { hour12: false });
-    const seconds = state.taskStartedAt ? Math.max(0, Math.floor(Date.now() / 1000 - state.taskStartedAt)) : 0;
+    const end = state.task.finishedAt || Date.now() / 1000;
+    const seconds = state.taskStartedAt ? Math.max(0, Math.floor(end - state.taskStartedAt)) : 0;
     const h = String(Math.floor(seconds / 3600)).padStart(2, "0");
     const m = String(Math.floor((seconds % 3600) / 60)).padStart(2, "0");
     const s = String(seconds % 60).padStart(2, "0");

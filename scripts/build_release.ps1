@@ -27,6 +27,7 @@ $rootFiles = @(
     "config.py",
     "console_store.py",
     "console_server.py",
+    "task_status.py",
     "coordinator.py",
     "environment_manager.py",
     "gmail_register_local.py",

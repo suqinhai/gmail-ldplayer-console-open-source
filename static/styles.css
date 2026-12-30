@@ -341,7 +341,7 @@ button:disabled { cursor: not-allowed; opacity: 0.38; }
 .card-index { display: block; margin-bottom: 5px; }
 .status-tag { padding: 5px 9px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font: 9px "Cascadia Mono", monospace; }
 .status-tag.online, .state-badge.active, .twofa-badge.enabled, .twofa-badge.phone_enabled { color: var(--green); border-color: rgba(93, 214, 160, 0.3); background: rgba(93, 214, 160, 0.06); }
-.status-tag.warn, .state-badge.pending, .twofa-badge.pending { color: var(--gold-bright); border-color: rgba(231, 184, 77, 0.3); background: rgba(231, 184, 77, 0.06); }
+.status-tag.warn, .state-badge.pending, .state-badge.partial, .state-badge.play_store_manual, .twofa-badge.pending { color: var(--gold-bright); border-color: rgba(231, 184, 77, 0.3); background: rgba(231, 184, 77, 0.06); }
 
 .quick-form { padding: 18px 20px 4px; display: grid; grid-template-columns: 1.2fr 1.2fr 0.7fr; gap: 10px; }
 .quick-form .primary-button { grid-column: 1 / -1; }
@@ -405,7 +405,7 @@ tbody tr { transition: background 120ms ease; }
 tbody tr:hover { background: rgba(231, 184, 77, 0.025); }
 .empty-row td { height: 110px; color: var(--muted-2); text-align: center; }
 .state-badge, .twofa-badge { padding: 4px 7px; border: 1px solid var(--line); border-radius: 99px; color: var(--muted); font: 9px "Cascadia Mono", monospace; }
-.state-badge.disabled { color: var(--red); }
+.state-badge.disabled, .state-badge.failed { color: var(--red); }
 .table-action { padding: 5px 9px; border: 1px solid var(--line); border-radius: 5px; color: var(--gold-bright); background: transparent; font-size: 9px; }
 .table-action:hover { border-color: var(--gold); }
 

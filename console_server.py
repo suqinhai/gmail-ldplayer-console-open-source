@@ -27,6 +27,7 @@ from typing import Any
 
 import ldplayer
 from console_store import STORE
+from task_status import PLAY_STORE_HANDOFF_EXIT, finished_batch_state
 
 
 ROOT = Path(__file__).resolve().parent
@@ -409,18 +410,23 @@ class TaskManager:
                     STORE.save_task(self._snapshot_locked())
                 code = process.wait()
                 with self._lock:
+                    task.process = None
                     task.exit_code = code
+                    if code == PLAY_STORE_HANDOFF_EXIT:
+                        # No new account was started. Leave the current instance to the user.
+                        break
                     if code == 0:
                         task.completed += 1
                     else:
                         task.failed += 1
-                    task.process = None
                     STORE.import_legacy(ROOT)
                     STORE.save_task(self._snapshot_locked())
                 if task.stop_event.is_set():
                     break
             with self._lock:
-                task.state = "stopped" if task.stop_event.is_set() else "finished"
+                task.state = "stopped" if task.stop_event.is_set() else finished_batch_state(
+                    task.completed, task.failed, task.exit_code
+                )
                 task.finished_at = time.time()
                 STORE.save_task(self._snapshot_locked())
         except Exception as exc:
